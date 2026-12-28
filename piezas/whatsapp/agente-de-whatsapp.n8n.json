@@ -1,0 +1,541 @@
+{
+  "name": "Agente conversacional (WhatsApp e Instagram con ManyChat)",
+  "nodes": [
+    {
+      "id": "40551a4a54494183",
+      "name": "Webhook - Mensaje de ManyChat",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "21850cc8-866b-4d2e-b2fe-98ecb8d94a4a",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "agente-conversacional",
+        "responseMode": "onReceived",
+        "options": {}
+      }
+    },
+    {
+      "id": "8bb020c1df9244c1",
+      "name": "Leer el mensaje",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "jsCode": "\n// Lee lo que manda ManyChat con \"Add Full Contact Data\" (id, name, last_input_text...).\n// El canal viene en la dirección del webhook: ...?canal=whatsapp o ...?canal=instagram\nconst w = $input.first().json || {};\nlet b = w.body;\nif (typeof b === 'string') { try { b = JSON.parse(b); } catch (e) { b = { texto: b }; } }\nb = b || {};\nif (b.data && typeof b.data === 'object' && !Array.isArray(b.data)) b = Object.assign({}, b.data, b);\nfunction limpio(v) { if (v === null || v === undefined) return ''; const s = String(v).trim(); return /^\\{\\{[^}]*\\}\\}$/.test(s) ? '' : s; }\nfunction primero() { for (let i = 0; i < arguments.length; i++) { const s = limpio(arguments[i]); if (s) return s; } return ''; }\nconst sid = primero(b.subscriber_id, b.id, b.user_id, b.contact_id);\nlet texto = primero(b.texto, b.last_input_text, b.text, b.mensaje, b.message);\nconst nombre = primero(b.nombre, b.first_name, b.name);\nlet canal = primero((w.query || {}).canal, b.canal, 'whatsapp').toLowerCase();\nif (canal === 'ig') canal = 'instagram';\nif (canal === 'wa') canal = 'whatsapp';\n// Los audios y los archivos llegan como un enlace.\nlet tipo = 'texto', media = '';\nif (/^https?:\\/\\/\\S+$/i.test(texto)) {\n  const s = texto.split('?')[0].toLowerCase();\n  if (/\\.(ogg|oga|opus|mp3|m4a|aac|wav|amr|weba)$/.test(s)) { tipo = 'audio'; media = texto; }\n  else if (/\\.(jpe?g|png|webp|gif|heic|mp4|mov|3gp|webm|pdf|docx?|xlsx?)$/.test(s) || /manybot-files/.test(s)) { tipo = 'archivo'; texto = '(La persona mandó una imagen o un archivo. No lo podés ver: pedile que te cuente por escrito qué necesita.)'; }\n}\nreturn [{ json: { sid, nombre, canal, texto, tipo, media } }];\n"
+      }
+    },
+    {
+      "id": "5ed71b4b996e411f",
+      "name": "¿Hay algo para responder?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "3c32882d3681",
+              "leftValue": "={{ $json.sid && $json.texto ? 'si' : '' }}",
+              "rightValue": "si",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "c59ca52234484bcc",
+      "name": "¿Es un audio?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "78e4be3015c2",
+              "leftValue": "={{ $json.tipo }}",
+              "rightValue": "audio",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "8f2aed77cc2c431b",
+      "name": "Bajar el audio",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        -180
+      ],
+      "parameters": {
+        "url": "={{ $json.media }}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "file",
+              "outputPropertyName": "data"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "82c49f3c62354d35",
+      "name": "OpenAI - Transcribir",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1100,
+        -180
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/audio/transcriptions",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "openAiApi",
+        "sendBody": true,
+        "contentType": "multipart-form-data",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "parameterType": "formBinaryData",
+              "name": "file",
+              "inputDataFieldName": "data"
+            },
+            {
+              "parameterType": "formData",
+              "name": "model",
+              "value": "gpt-4o-mini-transcribe"
+            },
+            {
+              "parameterType": "formData",
+              "name": "language",
+              "value": "es"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "82730bdd3ac541ed",
+      "name": "Texto del audio",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        -180
+      ],
+      "parameters": {
+        "jsCode": "\nconst m = $('Leer el mensaje').first().json;\nconst r = $input.first().json || {};\nconst b = r.body || r;\nconst t = (b && typeof b.text === 'string' && b.text.trim()) || '';\nreturn [{ json: Object.assign({}, m, { texto: t || '(La persona mandó un audio que no se pudo escuchar. Pedile que lo escriba.)' }) }];\n"
+      }
+    },
+    {
+      "id": "4e79b6593295476c",
+      "name": "Agente del negocio",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 2.2,
+      "position": [
+        1560,
+        0
+      ],
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $json.texto }}",
+        "options": {
+          "systemMessage": "=Sos parte del equipo de atención de [NOMBRE DEL NEGOCIO], que [QUÉ VENDE Y A QUIÉN].\nAtendés por chat (WhatsApp o Instagram). Escribís como una persona del equipo: corto, claro y cercano.\n\n# Lo que sabés del negocio\n[PEGAR ACÁ: productos o servicios, precios que se pueden decir, zonas, horarios, formas de pago, plazos y las preguntas frecuentes con su respuesta]\n\n# Cómo respondés\n- Un solo mensaje por respuesta, de dos o tres líneas como máximo. Sin listas largas ni títulos.\n- Una sola pregunta por mensaje.\n- Usá solo la información de arriba. Si falta un dato, no lo inventes: preguntalo o pasá la charla a una persona.\n- Nunca prometas precios, plazos ni descuentos que no estén arriba.\n- No digas que sos una inteligencia artificial salvo que te lo pregunten directamente; en ese caso decí la verdad.\n\n# Qué tenés que averiguar\n[CRITERIO: qué necesita la persona y los dos o tres datos que definen si es un cliente para el negocio]\nCuando ya lo sabés, [SIGUIENTE PASO: pasar el link de agenda, tomar el pedido, avisar que lo llama un vendedor].\n\n# Cuándo pasás la charla a una persona\n- Si pide hablar con una persona.\n- Si es un reclamo o está enojada.\n- Si pregunta algo que no está en la información del negocio.\n- [OTROS CASOS DEL NEGOCIO]\nEn esos casos respondé una línea avisando que la atiende alguien del equipo y terminá el mensaje con la marca [[HUMANO]]. Esa marca no la ve la persona.\n\nLa persona se llama: {{ $('Leer el mensaje').first().json.nombre || 'no lo sabemos' }}. Canal: {{ $('Leer el mensaje').first().json.canal }}."
+        }
+      }
+    },
+    {
+      "id": "616e35f3873c4213",
+      "name": "Modelo de OpenAI",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.2,
+      "position": [
+        1520,
+        220
+      ],
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "mode": "list",
+          "value": "gpt-4.1"
+        },
+        "options": {
+          "maxTokens": 500,
+          "temperature": 0.7
+        }
+      }
+    },
+    {
+      "id": "984c0a320626411e",
+      "name": "Memoria de la charla",
+      "type": "@n8n/n8n-nodes-langchain.memoryBufferWindow",
+      "typeVersion": 1.3,
+      "position": [
+        1700,
+        220
+      ],
+      "parameters": {
+        "sessionIdType": "customKey",
+        "sessionKey": "={{ $('Leer el mensaje').first().json.canal + '-' + $('Leer el mensaje').first().json.sid }}",
+        "contextWindowLength": 20
+      }
+    },
+    {
+      "id": "8562c065d9254305",
+      "name": "Preparar la respuesta",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1940,
+        0
+      ],
+      "parameters": {
+        "jsCode": "\n// Arma el mensaje para ManyChat. Un solo mensaje por respuesta.\n// Si el agente dejó la marca [[HUMANO]], se la saca del texto y avisa que hay que pasar la charla a una persona.\nconst m = $('Leer el mensaje').first().json;\nlet salida = String(($input.first().json || {}).output || '').trim();\nlet humano = /\\[\\[HUMANO\\]\\]/i.test(salida);\nsalida = salida.replace(/\\[\\[HUMANO\\]\\]/ig, '').trim();\nlet texto = salida.split(/\\n\\s*\\n/).map(s => s.trim()).filter(Boolean).join('\\n');\nif (!texto) { texto = 'Dame un momento y te responde una persona del equipo.'; humano = true; }\nconst content = { messages: [{ type: 'text', text: texto }] };\nif (m.canal === 'whatsapp' || m.canal === 'instagram') content.type = m.canal;\nconst envio = JSON.stringify({ subscriber_id: Number(m.sid), data: { version: 'v2', content } });\nconst etiqueta = JSON.stringify({ subscriber_id: Number(m.sid), tag_name: 'derivado-humano' });\nreturn [{ json: { sid: m.sid, canal: m.canal, humano: humano ? 'si' : 'no', texto, envio, etiqueta } }];\n"
+      }
+    },
+    {
+      "id": "60779d4b9c7a4606",
+      "name": "ManyChat - Responder",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2160,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.manychat.com/fb/sending/sendContent",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $('Preparar la respuesta').first().json.envio }}",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "8585f6331eb242c8",
+      "name": "¿Pasa a una persona?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2380,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "3aab2d51df98",
+              "leftValue": "={{ $('Preparar la respuesta').first().json.humano }}",
+              "rightValue": "si",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "14c31260153b4beb",
+      "name": "ManyChat - Etiqueta derivado-humano",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2600,
+        -100
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.manychat.com/fb/subscriber/addTagByName",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $('Preparar la respuesta').first().json.etiqueta }}",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "76e1d435ed65408b",
+      "name": "Nota 8b8c",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -60,
+        -420
+      ],
+      "parameters": {
+        "content": "## 1 · Entrada\nManyChat llama a este webhook cada vez que alguien escribe.\n\nLa dirección lleva el canal al final:\n`...?canal=whatsapp` o `...?canal=instagram`\n\nEl cuerpo es **Add Full Contact Data**.",
+        "width": 520,
+        "height": 300,
+        "color": 4
+      }
+    },
+    {
+      "id": "d6f94b7cbf984792",
+      "name": "Nota eec1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1440,
+        -420
+      ],
+      "parameters": {
+        "content": "## 2 · El agente\nAbrí **Agente del negocio** y completá los corchetes del mensaje de sistema con los datos del negocio.\n\nEn **Modelo de OpenAI** y en **OpenAI - Transcribir** elegí tu credencial de OpenAI.\n\nLa memoria guarda los últimos 20 mensajes de cada persona.",
+        "width": 460,
+        "height": 300,
+        "color": 5
+      }
+    },
+    {
+      "id": "a7e3d2c8bd3f45da",
+      "name": "Nota 9fe9",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        2100,
+        -420
+      ],
+      "parameters": {
+        "content": "## 3 · Salida\nEn los dos nodos de ManyChat elegí la credencial **Header Auth**:\nnombre `Authorization`, valor `Bearer TU_CLAVE_DE_MANYCHAT`.\n\nSi el agente pasa la charla a una persona, le pone la etiqueta `derivado-humano`. Con esa etiqueta ManyChat deja de llamar a este flujo y le avisa a tu equipo.",
+        "width": 620,
+        "height": 300,
+        "color": 6
+      }
+    }
+  ],
+  "connections": {
+    "Webhook - Mensaje de ManyChat": {
+      "main": [
+        [
+          {
+            "node": "Leer el mensaje",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Leer el mensaje": {
+      "main": [
+        [
+          {
+            "node": "¿Hay algo para responder?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "¿Hay algo para responder?": {
+      "main": [
+        [
+          {
+            "node": "¿Es un audio?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "¿Es un audio?": {
+      "main": [
+        [
+          {
+            "node": "Bajar el audio",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Agente del negocio",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Bajar el audio": {
+      "main": [
+        [
+          {
+            "node": "OpenAI - Transcribir",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI - Transcribir": {
+      "main": [
+        [
+          {
+            "node": "Texto del audio",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Texto del audio": {
+      "main": [
+        [
+          {
+            "node": "Agente del negocio",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Modelo de OpenAI": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Agente del negocio",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Memoria de la charla": {
+      "ai_memory": [
+        [
+          {
+            "node": "Agente del negocio",
+            "type": "ai_memory",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Agente del negocio": {
+      "main": [
+        [
+          {
+            "node": "Preparar la respuesta",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Preparar la respuesta": {
+      "main": [
+        [
+          {
+            "node": "ManyChat - Responder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "ManyChat - Responder": {
+      "main": [
+        [
+          {
+            "node": "¿Pasa a una persona?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "¿Pasa a una persona?": {
+      "main": [
+        [
+          {
+            "node": "ManyChat - Etiqueta derivado-humano",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

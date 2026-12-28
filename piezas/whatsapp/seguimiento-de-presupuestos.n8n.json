@@ -1,0 +1,415 @@
+{
+  "name": "Seguimiento de presupuestos",
+  "nodes": [
+    {
+      "id": "524cffe0a013443d",
+      "name": "Horario",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 9 * * 1-5"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "a34495fc2afa49fe",
+      "name": "Configuración",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Completá estos datos. Es lo único que hay que tocar en todo el flujo.\nconst config = {\n  planilla: 'PEGAR ACÁ EL LINK DE LA PLANILLA DE GOOGLE',\n  hoja: 'presupuestos-enviados',          // nombre de la pestaña\n  negocio: 'NOMBRE DEL NEGOCIO',\n  firma: 'NOMBRE DE QUIEN FIRMA',\n  tono: 'cercano y breve, de vos',         // cómo le escribís a un cliente\n  diasSinRespuesta: 3,                     // días desde el último contacto para volver a escribir\n  maximoDeSeguimientos: 2,                 // después de esta cantidad pasa a \"Sin respuesta\"\n  maximoPorDia: 20,                        // tope de mensajes por corrida\n};\n\nif (config.planilla) { const m = String(config.planilla).match(/\\/d\\/([\\w-]+)/); config.planillaId = m ? m[1] : String(config.planilla).trim(); }\nreturn [{ json: config }];\n"
+      }
+    },
+    {
+      "id": "ec09c18ec4534c35",
+      "name": "Sheets - Leer los presupuestos",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://sheets.googleapis.com/v4/spreadsheets/' + $('Configuración').first().json.planillaId + '/values/' + encodeURIComponent(\"'\" + String($('Configuración').first().json.hoja).replace(/'/g, \"''\") + \"'\") + '?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=SERIAL_NUMBER' }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleSheetsOAuth2Api",
+        "options": {
+          "timeout": 60000
+        }
+      }
+    },
+    {
+      "id": "87f9f334482b4fdd",
+      "name": "Elegir a quién escribir",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// ---- utilidades (no hace falta tocarlas) ----\nfunction norm(s) { return String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').trim(); }\nfunction num(v) { if (typeof v === 'number') return v; let s = String(v || '').replace(/[^\\d,.\\-]/g, ''); if (!s) return 0;\n  if (s.includes(',') && s.includes('.')) { if (s.lastIndexOf(',') > s.lastIndexOf('.')) s = s.replace(/\\./g, '').replace(',', '.'); else s = s.replace(/,/g, ''); }\n  else if (s.includes(',')) s = s.replace(',', '.'); return parseFloat(s) || 0; }\nfunction fecha(v) { if (v === '' || v === null || v === undefined) return null;\n  if (typeof v === 'number') return new Date(Math.round((v - 25569) * 86400000));\n  const s = String(v).trim(); let m = s.match(/^(\\d{4})-(\\d{1,2})-(\\d{1,2})/); if (m) return new Date(Date.UTC(+m[1], m[2] - 1, +m[3]));\n  m = s.match(/^(\\d{1,2})[\\/\\-.](\\d{1,2})[\\/\\-.](\\d{2,4})/); if (m) { const y = +m[3] < 100 ? 2000 + +m[3] : +m[3]; return new Date(Date.UTC(y, m[2] - 1, +m[1])); } return null; }\nfunction leer(resp) { const v = resp.values || []; const h = (v[0] || []).map(x => String(x).trim());\n  const rows = v.slice(1).map((r, i) => { const o = { _fila: i + 2 }; h.forEach((k, j) => { o[k] = (r[j] === undefined ? '' : r[j]); }); return o; });\n  return { h, rows }; }\nfunction idx(h, empieza) { const e = norm(empieza); return h.findIndex(k => norm(k).startsWith(e)); }\nfunction val(o, h, empieza) { const i = idx(h, empieza); return i < 0 ? '' : o[h[i]]; }\nfunction letra(i) { let s = ''; i++; while (i > 0) { const m = (i - 1) % 26; s = String.fromCharCode(65 + m) + s; i = Math.floor((i - 1) / 26); } return s; }\nfunction correo(para, asunto, html) { const b = s => Buffer.from(s, 'utf8').toString('base64');\n  const msg = ['To: ' + para, 'Subject: =?UTF-8?B?' + b(asunto) + '?=', 'MIME-Version: 1.0', 'Content-Type: text/html; charset=UTF-8', 'Content-Transfer-Encoding: base64', '', b(html)].join('\\r\\n');\n  return Buffer.from(msg, 'utf8').toString('base64').replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, ''); }\nfunction plata(n) { return Math.round(n).toLocaleString('es-AR'); }\nfunction dmy(d) { return String(d.getUTCDate()).padStart(2, '0') + '/' + String(d.getUTCMonth() + 1).padStart(2, '0') + '/' + d.getUTCFullYear(); }\nconst HOY = fecha($now.toFormat('yyyy-MM-dd'));\nconst DIA = 86400000;\n// ---------------------------------------------\n\nconst cfg = $('Configuración').first().json;\nconst { h, rows } = leer($input.first().json);\nconst iEstado = idx(h, 'estado'), iUlt = idx(h, 'ultimo contacto'), iSeg = idx(h, 'seguimientos'), iNotas = idx(h, 'notas');\nif (iEstado < 0 || iUlt < 0 || iSeg < 0) throw new Error('La planilla tiene que tener las columnas Estado, Último contacto y Seguimientos hechos.');\nconst salida = [];\nfor (const r of rows) {\n  if (norm(val(r, h, 'estado')) !== 'enviado') continue;\n  const base = fecha(val(r, h, 'ultimo contacto')) || fecha(val(r, h, 'fecha de envio'));\n  if (!base) continue;\n  const dias = Math.floor((HOY - base) / DIA);\n  if (dias < cfg.diasSinRespuesta) continue;\n  const hechos = num(val(r, h, 'seguimientos'));\n  const rango = c => \"'\" + String(cfg.hoja).replace(/'/g, \"''\") + \"'!\" + letra(c) + r._fila;\n  if (hechos >= cfg.maximoDeSeguimientos) {\n    salida.push({ accion: 'cerrar', cliente: val(r, h, 'cliente'), anotar: JSON.stringify({ valueInputOption: 'USER_ENTERED', data: [{ range: rango(iEstado), values: [['Sin respuesta']] }] }) });\n  } else if (salida.filter(x => x.accion === 'seguir').length < cfg.maximoPorDia) {\n    salida.push({ accion: 'seguir', fila: r._fila, cliente: String(val(r, h, 'cliente')), contacto: String(val(r, h, 'contacto')).trim(), pidio: String(val(r, h, 'que pidio')),\n      numero: hechos + 1, dias, rUlt: rango(iUlt), rSeg: rango(iSeg), rNotas: iNotas >= 0 ? rango(iNotas) : '' });\n  }\n}\nreturn salida.map(j => ({ json: j }));\n"
+      }
+    },
+    {
+      "id": "52fd82f781ce409b",
+      "name": "¿Se le escribe?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c2ff9236d8aa",
+              "leftValue": "={{ $json.accion }}",
+              "rightValue": "seguir",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "c5b91f3fc877479c",
+      "name": "Armar el pedido",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        -120
+      ],
+      "parameters": {
+        "jsCode": "const cfg = $('Configuración').first().json;\nreturn $input.all().map((it, i) => {\n  const d = it.json;\n  const cuerpo = JSON.stringify({ model: 'gpt-4.1', temperature: 0.6, max_tokens: 250, messages: [\n    { role: 'system', content: 'Escribís mensajes de seguimiento para ' + cfg.negocio + '. Tono: ' + cfg.tono + '. Máximo cuatro líneas. Mencioná lo que la persona pidió y ofrecé resolver una duda concreta. Sin presionar, sin ofrecer descuentos, sin inventar precios ni plazos. Devolvé solo el texto del mensaje, sin asunto y sin firma.' },\n    { role: 'user', content: 'Cliente: ' + d.cliente + '\\nPidió: ' + d.pidio + '\\nLe mandamos el presupuesto hace ' + d.dias + ' días y no respondió.\\nEs el seguimiento número ' + d.numero + '.' } ] });\n  return { json: Object.assign({}, d, { cuerpo }), pairedItem: { item: i } };\n});\n"
+      }
+    },
+    {
+      "id": "a8b08f8e239d4fba",
+      "name": "OpenAI - Escribir el mensaje",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1320,
+        -120
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/chat/completions",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "openAiApi",
+        "options": {
+          "timeout": 60000
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.cuerpo }}"
+      }
+    },
+    {
+      "id": "6fcb343f0457443b",
+      "name": "Armar el borrador",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        -120
+      ],
+      "parameters": {
+        "jsCode": "// ---- utilidades (no hace falta tocarlas) ----\nfunction norm(s) { return String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').trim(); }\nfunction num(v) { if (typeof v === 'number') return v; let s = String(v || '').replace(/[^\\d,.\\-]/g, ''); if (!s) return 0;\n  if (s.includes(',') && s.includes('.')) { if (s.lastIndexOf(',') > s.lastIndexOf('.')) s = s.replace(/\\./g, '').replace(',', '.'); else s = s.replace(/,/g, ''); }\n  else if (s.includes(',')) s = s.replace(',', '.'); return parseFloat(s) || 0; }\nfunction fecha(v) { if (v === '' || v === null || v === undefined) return null;\n  if (typeof v === 'number') return new Date(Math.round((v - 25569) * 86400000));\n  const s = String(v).trim(); let m = s.match(/^(\\d{4})-(\\d{1,2})-(\\d{1,2})/); if (m) return new Date(Date.UTC(+m[1], m[2] - 1, +m[3]));\n  m = s.match(/^(\\d{1,2})[\\/\\-.](\\d{1,2})[\\/\\-.](\\d{2,4})/); if (m) { const y = +m[3] < 100 ? 2000 + +m[3] : +m[3]; return new Date(Date.UTC(y, m[2] - 1, +m[1])); } return null; }\nfunction leer(resp) { const v = resp.values || []; const h = (v[0] || []).map(x => String(x).trim());\n  const rows = v.slice(1).map((r, i) => { const o = { _fila: i + 2 }; h.forEach((k, j) => { o[k] = (r[j] === undefined ? '' : r[j]); }); return o; });\n  return { h, rows }; }\nfunction idx(h, empieza) { const e = norm(empieza); return h.findIndex(k => norm(k).startsWith(e)); }\nfunction val(o, h, empieza) { const i = idx(h, empieza); return i < 0 ? '' : o[h[i]]; }\nfunction letra(i) { let s = ''; i++; while (i > 0) { const m = (i - 1) % 26; s = String.fromCharCode(65 + m) + s; i = Math.floor((i - 1) / 26); } return s; }\nfunction correo(para, asunto, html) { const b = s => Buffer.from(s, 'utf8').toString('base64');\n  const msg = ['To: ' + para, 'Subject: =?UTF-8?B?' + b(asunto) + '?=', 'MIME-Version: 1.0', 'Content-Type: text/html; charset=UTF-8', 'Content-Transfer-Encoding: base64', '', b(html)].join('\\r\\n');\n  return Buffer.from(msg, 'utf8').toString('base64').replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, ''); }\nfunction plata(n) { return Math.round(n).toLocaleString('es-AR'); }\nfunction dmy(d) { return String(d.getUTCDate()).padStart(2, '0') + '/' + String(d.getUTCMonth() + 1).padStart(2, '0') + '/' + d.getUTCFullYear(); }\nconst HOY = fecha($now.toFormat('yyyy-MM-dd'));\nconst DIA = 86400000;\n// ---------------------------------------------\n\nconst cfg = $('Configuración').first().json;\nconst pedidos = $('Armar el pedido').all();\nreturn $input.all().map((it, i) => {\n  const d = pedidos[i].json;\n  const r = it.json || {};\n  const texto = String((((r.choices || [])[0] || {}).message || {}).content || '').trim();\n  if (!texto) throw new Error('La inteligencia artificial no devolvió el mensaje. Revisá la credencial y el saldo de OpenAI.');\n  const esCorreo = /^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(d.contacto);\n  const html = texto.split('\\n').map(l => l.trim()).filter(Boolean).map(l => '<p>' + l + '</p>').join('') + '<p>' + cfg.firma + '<br>' + cfg.negocio + '</p>';\n  const data = [{ range: d.rUlt, values: [[dmy(HOY)]] }, { range: d.rSeg, values: [[d.numero]] }];\n  if (d.rNotas) data.push({ range: d.rNotas, values: [[(esCorreo ? 'Borrador en Gmail. ' : 'Para mandar a mano: ') + 'Seguimiento ' + d.numero + ': ' + texto]] });\n  return { json: { cliente: d.cliente, esCorreo: esCorreo ? 'si' : 'no', texto,\n    borrador: esCorreo ? JSON.stringify({ message: { raw: correo(d.contacto, 'Tu presupuesto de ' + cfg.negocio, html) } }) : '',\n    anotar: JSON.stringify({ valueInputOption: 'USER_ENTERED', data }) }, pairedItem: { item: i } };\n});\n"
+      }
+    },
+    {
+      "id": "0dcdf5874bfc40a3",
+      "name": "¿El contacto es un correo?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1760,
+        -120
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "92f654a89172",
+              "leftValue": "={{ $json.esCorreo }}",
+              "rightValue": "si",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "600eab94d0c54469",
+      "name": "Gmail - Dejar el borrador",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1980,
+        -220
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://gmail.googleapis.com/gmail/v1/users/me/drafts",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "gmailOAuth2",
+        "options": {
+          "timeout": 60000
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.borrador }}"
+      }
+    },
+    {
+      "id": "3920d4e136834028",
+      "name": "Sheets - Anotar el seguimiento",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2200,
+        -120
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://sheets.googleapis.com/v4/spreadsheets/' + $('Configuración').first().json.planillaId + '/values:batchUpdate' }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleSheetsOAuth2Api",
+        "options": {
+          "timeout": 60000
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $('Armar el borrador').item.json.anotar }}"
+      }
+    },
+    {
+      "id": "af238ef67de640d8",
+      "name": "Sheets - Pasar a Sin respuesta",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1100,
+        140
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://sheets.googleapis.com/v4/spreadsheets/' + $('Configuración').first().json.planillaId + '/values:batchUpdate' }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleSheetsOAuth2Api",
+        "options": {
+          "timeout": 60000
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.anotar }}"
+      }
+    },
+    {
+      "id": "b803d040875e4fba",
+      "name": "Nota dcae",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        160,
+        -360
+      ],
+      "parameters": {
+        "content": "## 1 · Configuración\nAbrí **Configuración** y completá el link de la planilla, el nombre del negocio y los días.\n\nCorre de lunes a viernes a las 9. Se cambia en **Horario**.",
+        "width": 560,
+        "height": 240,
+        "color": 4
+      }
+    },
+    {
+      "id": "17e9fba746024987",
+      "name": "Nota b78d",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1040,
+        -520
+      ],
+      "parameters": {
+        "content": "## 2 · Credenciales\n**Sheets** (los tres nodos): Google Sheets OAuth2.\n**OpenAI - Escribir el mensaje**: tu clave de OpenAI.\n**Gmail - Dejar el borrador**: Gmail OAuth2.\n\nEl mensaje queda como **borrador**: lo revisás y lo mandás vos.",
+        "width": 700,
+        "height": 240,
+        "color": 5
+      }
+    }
+  ],
+  "connections": {
+    "Horario": {
+      "main": [
+        [
+          {
+            "node": "Configuración",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Configuración": {
+      "main": [
+        [
+          {
+            "node": "Sheets - Leer los presupuestos",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sheets - Leer los presupuestos": {
+      "main": [
+        [
+          {
+            "node": "Elegir a quién escribir",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Elegir a quién escribir": {
+      "main": [
+        [
+          {
+            "node": "¿Se le escribe?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "¿Se le escribe?": {
+      "main": [
+        [
+          {
+            "node": "Armar el pedido",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Sheets - Pasar a Sin respuesta",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Armar el pedido": {
+      "main": [
+        [
+          {
+            "node": "OpenAI - Escribir el mensaje",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI - Escribir el mensaje": {
+      "main": [
+        [
+          {
+            "node": "Armar el borrador",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Armar el borrador": {
+      "main": [
+        [
+          {
+            "node": "¿El contacto es un correo?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "¿El contacto es un correo?": {
+      "main": [
+        [
+          {
+            "node": "Gmail - Dejar el borrador",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Sheets - Anotar el seguimiento",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gmail - Dejar el borrador": {
+      "main": [
+        [
+          {
+            "node": "Sheets - Anotar el seguimiento",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
